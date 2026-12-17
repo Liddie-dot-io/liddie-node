@@ -1,0 +1,43 @@
+{
+  "name": "@liddie/sdk",
+  "version": "0.1.0",
+  "description": "Official Node.js library for the Liddie crypto payment API. Accept Bitcoin, Ethereum, USDT, USDC and 20+ cryptocurrencies with one API call and a signed webhook.",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "liddie",
+    "crypto-payments",
+    "cryptocurrency",
+    "payment-gateway",
+    "crypto-payment-gateway",
+    "bitcoin",
+    "ethereum",
+    "usdt",
+    "usdc",
+    "stablecoin",
+    "payments-api",
+    "webhooks",
+    "checkout"
+  ],
+  "homepage": "https://docs.liddie.io",
+  "author": "Liddie <support@liddie.io>",
+  "license": "MIT"
+}
