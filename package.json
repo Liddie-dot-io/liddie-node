@@ -41,7 +41,14 @@
     "webhooks",
     "checkout"
   ],
-  "homepage": "https://docs.liddie.io",
+  "homepage": "https://docs.liddie.io/sdks",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Liddie-dot-io/liddie-node.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Liddie-dot-io/liddie-node/issues"
+  },
   "author": "Liddie <office@liddie.io>",
   "license": "MIT",
   "devDependencies": {
