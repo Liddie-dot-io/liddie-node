@@ -1,0 +1,45 @@
+{
+  "name": "liddie",
+  "version": "0.1.1",
+  "description": "Official Liddie library for Node.js. This package re-exports @liddie/sdk, the canonical name.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@liddie/sdk": "^0.1.1"
+  },
+  "keywords": [
+    "liddie",
+    "crypto",
+    "payments",
+    "payment-gateway",
+    "webhook",
+    "sdk"
+  ],
+  "author": "Liddie <office@liddie.io>",
+  "license": "MIT",
+  "homepage": "https://docs.liddie.io/sdks",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Liddie-dot-io/liddie-node.git",
+    "directory": "alias"
+  },
+  "bugs": {
+    "url": "https://github.com/Liddie-dot-io/liddie-node/issues"
+  }
+}
