@@ -12,10 +12,8 @@ Requires Node.js 22 or later. Tested on Node.js 22, 24 and 26.
 ## Install
 
 ```bash
-npm install github:Liddie-dot-io/liddie-node
+npm install @liddie/sdk
 ```
-
-The package installs as `@liddie/sdk`, so the imports below work unchanged. It is not on the npm registry yet.
 
 ## Quickstart
 
