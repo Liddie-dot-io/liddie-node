@@ -42,7 +42,7 @@
     "checkout"
   ],
   "homepage": "https://docs.liddie.io",
-  "author": "Liddie <support@liddie.io>",
+  "author": "Liddie <office@liddie.io>",
   "license": "MIT",
   "devDependencies": {
     "@eslint/js": "^10.0.1",
