@@ -9,10 +9,23 @@ export const ENVIRONMENTS = Object.freeze({
 /** Statuses after which the payment has been settled to the merchant balance. */
 export const SETTLED_STATUSES = Object.freeze(['SWEPT', 'FINISHED'])
 
-/** Terminal statuses without a settlement. */
+/**
+ * Statuses without a settlement. EXPIRED is not final: a late deposit to the same
+ * address can still be detected and settled.
+ */
 export const FAILED_STATUSES = Object.freeze(['EXPIRED', 'CANCELLED', 'FAILED'])
 
 const PAYMENT_ID_RE = /^[0-9a-f]{24}$/i
+const API_KEY_BODY_RE = /^[A-Za-z0-9_-]{8,256}$/
+const AMOUNT_STRING_RE = /^\d{1,12}(\.\d{1,8})?$/
+const MAX_FIAT_AMOUNT = 999_999_999_999
+// A JSON number is a double: beyond 15 significant digits it no longer holds the exact decimal.
+const MAX_SIGNIFICANT_DIGITS = 15
+const MAX_RETRIES_LIMIT = 10
+const PAYMENT_FIELDS = new Set([
+  'currency', 'fiatCurrency', 'merchantOrderId', 'customerId', 'extraId', 'metadata',
+  'invoiceCallbackUrl', 'invoiceCancelUrl', 'ipnCallbackUrl', 'expiresIn',
+])
 const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,255}$/
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504])
 
@@ -55,16 +68,26 @@ export class LiddieClient {
    * @param {typeof fetch} [options.fetch] Injectable fetch (tests).
    */
   constructor({ apiKey, environment = 'sandbox', timeoutMs = 15_000, maxRetries = 2, fetch: fetchImpl = globalThis.fetch } = {}) {
-    const env = ENVIRONMENTS[environment]
-    if (!env) throw new LiddieError(`Unknown environment "${environment}" (use "sandbox" or "production")`)
+    const env = Object.hasOwn(ENVIRONMENTS, environment) ? ENVIRONMENTS[environment] : undefined
+    if (!env) throw new LiddieError('Unknown environment (use "sandbox" or "production")')
     if (typeof apiKey !== 'string' || !apiKey.startsWith(env.keyPrefix)) {
       throw new LiddieError(`The ${environment} environment needs a secret key starting with ${env.keyPrefix}`)
     }
-    if (/[\r\n]/.test(apiKey)) throw new LiddieError('The API key contains invalid characters')
+    // Secret keys are lid_test_ / lid_live_ followed by base64url characters. A strict
+    // check keeps control characters (which would surface the key in transport errors) out.
+    if (!API_KEY_BODY_RE.test(apiKey.slice(env.keyPrefix.length))) {
+      throw new LiddieError('The API key is malformed (check for spaces or hidden characters)')
+    }
     this.#apiKey = apiKey
     this.#env = env
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new LiddieError('timeoutMs must be a positive, finite number of milliseconds')
+    }
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > MAX_RETRIES_LIMIT) {
+      throw new LiddieError(`maxRetries must be an integer from 0 to ${MAX_RETRIES_LIMIT}`)
+    }
     this.#timeoutMs = timeoutMs
-    this.#maxRetries = Math.max(0, Math.trunc(maxRetries))
+    this.#maxRetries = maxRetries
     this.#fetch = fetchImpl
   }
 
@@ -74,7 +97,8 @@ export class LiddieClient {
    * retry after a crash never creates a second invoice.
    *
    * @param {object} input
-   * @param {number|string} input.amount Fiat amount, > 0.
+   * @param {number|string} input.amount Fiat amount, > 0: a number, or a plain decimal string
+   *   such as "49.90" (up to 12 integer digits and 8 decimals).
    * @param {string} [input.currency] Ticker the payer pays in (BTC, USDT_TRC20...). Omit to let the payer choose.
    * @param {'USD'|'EUR'} [input.fiatCurrency] Safety check against your display currency.
    * @param {string} [input.merchantOrderId]
@@ -87,16 +111,21 @@ export class LiddieClient {
    * @param {string} [input.idempotencyKey]
    */
   async createPayment(input) {
-    const { idempotencyKey = randomUUID(), amount, ...rest } = input ?? {}
-    const fiat = typeof amount === 'string' ? Number(amount) : amount
-    if (typeof fiat !== 'number' || !Number.isFinite(fiat) || fiat <= 0) {
-      throw new LiddieError('amount must be a positive fiat amount')
-    }
-    if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
+    const { idempotencyKey: givenKey, amount, ...options } = input ?? {}
+    const fiat = parseFiatAmount(amount)
+    const idempotencyKey = givenKey ?? randomUUID()
+    if (typeof idempotencyKey !== 'string' || !IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
       throw new LiddieError('idempotencyKey must be 1-255 printable ASCII characters without spaces')
     }
+    // Unknown fields are rejected here: the API silently drops them, so a typo would
+    // otherwise create a payment without the setting you meant to send.
+    const body = { amount: fiat }
+    for (const [field, value] of Object.entries(options)) {
+      if (!PAYMENT_FIELDS.has(field)) throw new LiddieError(`Unknown payment field: ${field}`)
+      if (value !== undefined && value !== null) body[field] = value
+    }
     const payment = await this.#request('POST', '/api/v1/payments', {
-      body: { ...rest, amount: fiat },
+      body,
       headers: { 'Idempotency-Key': idempotencyKey },
       retry: true,
     })
@@ -110,7 +139,7 @@ export class LiddieClient {
 
   /**
    * List payments. Response: { items, total }.
-   * @param {{ status?: string, currency?: string, from?: string, to?: string, q?: string, page?: number, limit?: number }} [filters]
+   * @param {{ status?: string, currency?: string, from?: string, to?: string, q?: string, page?: number, limit?: number, orderId?: string, excludeAbandoned?: boolean }} [filters]
    */
   async listPayments(filters = {}) {
     const query = new URLSearchParams()
@@ -129,7 +158,7 @@ export class LiddieClient {
   /**
    * Sandbox only: simulate a deposit on one of your sandbox payments.
    * @param {string} paymentId
-   * @param {'paid'|'partial'|'underpaid'|'overpaid'|'expire'|'cancel'} scenario
+   * @param {'paid'|'partial'|'underpaid'|'overpaid'|'expire'|'cancel'|'wrong_currency'|'repeat_deposit'|'aml_flag'} scenario
    * @param {{ amount?: string, confirmations?: 'instant'|'stepped' }} [options]
    */
   async simulatePayment(paymentId, scenario, options = {}) {
@@ -143,7 +172,7 @@ export class LiddieClient {
   /** Turn the relative invoiceUrl returned by the API into the full hosted checkout link. */
   checkoutUrl(invoiceUrl) {
     // Only a same-origin path: "//host" and backslashes would resolve to another origin.
-    if (typeof invoiceUrl !== 'string' || !/^\/(?![/\\])[^\\\s\x00-\x1f\x7f]*$/.test(invoiceUrl)) return undefined
+    if (typeof invoiceUrl !== 'string' || !/^\/(?![/\\])[^\\\s\p{Cc}]*$/u.test(invoiceUrl)) return undefined
     const url = new URL(invoiceUrl, this.#env.checkoutBase)
     return url.origin === new URL(this.#env.checkoutBase).origin ? url.toString() : undefined
   }
@@ -155,6 +184,7 @@ export class LiddieClient {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (attempt > 0) await sleep(backoffMs(attempt))
       let response
+      let parsed
       try {
         response = await this.#fetch(url, {
           method,
@@ -168,17 +198,44 @@ export class LiddieClient {
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         })
+        parsed = await readJson(response)
       } catch (err) {
-        lastError = new LiddieError(`Request to Liddie failed: ${err instanceof Error ? err.name : 'network error'}`, { cause: err })
+        // Only the error name: transport messages can echo request details.
+        lastError = new LiddieError(`Request to Liddie failed: ${err instanceof Error ? err.name : 'network error'}`)
         continue
       }
-      const parsed = await readJson(response)
       if (response.ok) return parsed
       lastError = toError(response.status, parsed)
       if (!RETRYABLE_STATUS.has(response.status)) break
     }
     throw lastError
   }
+}
+
+/** Significant digits of a plain decimal string ("0012.50" has 3). */
+const significantDigits = (decimal) => {
+  const [integer, fraction = ''] = decimal.split('.')
+  return `${integer}${fraction.replace(/0+$/, '')}`.replace(/^0+/, '').length
+}
+
+/**
+ * Validate a fiat amount and return it as a number. Numbers are checked through their
+ * shortest decimal form, strings must be plain decimals (no sign, exponent, hex,
+ * separators or whitespace), and both are limited to 8 decimals and 15 significant
+ * digits, so the amount sent is exactly the amount meant.
+ */
+const parseFiatAmount = (amount) => {
+  const message = 'amount must be a positive fiat amount with at most 8 decimals and 15 significant digits, for example 49.90'
+  let decimal
+  if (typeof amount === 'string') decimal = amount
+  else if (typeof amount === 'number' && Number.isFinite(amount)) decimal = String(amount)
+  else throw new LiddieError(message)
+  if (!AMOUNT_STRING_RE.test(decimal) || significantDigits(decimal) > MAX_SIGNIFICANT_DIGITS) {
+    throw new LiddieError(message)
+  }
+  const value = Number(decimal)
+  if (value <= 0 || value > MAX_FIAT_AMOUNT) throw new LiddieError(message)
+  return value
 }
 
 /** Validate a payment id before it is placed in a URL path. */

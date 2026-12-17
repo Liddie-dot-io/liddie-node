@@ -7,7 +7,7 @@ Accept crypto payments in Node.js with the [Liddie](https://liddie.io) payment A
 - A safe fulfilment helper: never ships an order on the webhook alone, and never ships an underpaid one.
 - Sandbox support, so you can simulate deposits without real funds.
 
-Requires Node.js 20 or later.
+Requires Node.js 22 or later. Tested on Node.js 22, 24 and 26.
 
 ## Install
 
@@ -53,12 +53,20 @@ const payment = await liddie.getPayment(verified.payload.paymentId)
 switch (decideFulfilment(verified.payload, payment)) {
   case 'fulfil':    /* settled and fully paid: ship the order */ break
   case 'underpaid': /* money received but short: do not ship */ break
-  case 'failed':    /* expired or cancelled */ break
-  default:          /* not final yet: wait for the next delivery */
+  case 'review':    /* repeat or wrong-currency deposit: credit it, have a person decide */ break
+  case 'expired':   /* expired before it was fully paid; not final, a late deposit can still settle it */ break
+  case 'cancelled': /* cancelled */ break
+  default:          /* 'pending': not final yet, wait for the next delivery */
 }
 ```
 
-Deduplicate on `verified.deliveryId`, because retries and replays reuse it. Answer `2xx` only once your work is stored; any other answer makes Liddie retry.
+Deduplicate on `verified.dedupeKey`: it is built from signed fields (payment id, event and amount received), so a replay cannot dodge it, while `verified.deliveryId` is an unsigned header. Answer `2xx` only once your work is stored; any other answer makes Liddie retry.
+
+Match orders by the `paymentId` you stored when you created the payment, not by `merchantOrderId`: a second deposit to a settled address creates a child payment that inherits the parent's `merchantOrderId` and metadata, and the helper sends it to `review`.
+
+`fulfil` can come from more than one delivery of the same payment (a late `payment.confirming` retried after `payment.finished`, for example), so ship on the transition to paid, once per order: `UPDATE orders SET status = 'paid' WHERE id = ? AND status <> 'paid'` and act only when a row changed. When `payment.finished` arrives and the helper still says `pending`, answer non-2xx so Liddie retries: that event is sent once.
+
+The helpers verify the merchant **webhook** (`x-liddie-sig`). The per-payment IPN callback (`ipnCallbackUrl`) uses a different signature scheme and is not verified by this library; point it elsewhere or leave it unset.
 
 ## Examples
 
@@ -84,7 +92,9 @@ LIDDIE_API_KEY=lid_test_... node examples/sandbox-flow.js
 | `cancelPayment(id)` | `POST /api/v1/payments/:id/cancel` | `payments:cancel` |
 | `simulatePayment(id, scenario)` | `POST /api/v1/sandbox/payments/:id/simulate` (sandbox only) | `payments:create` |
 
-Errors are thrown as `LiddieError`, with `status` (HTTP), `code` (when the API sends one) and `message`. The client retries `429`, `502`, `503` and network errors on reads and on payment creation (which is idempotent), with backoff. It never follows redirects, so your key is only ever sent to Liddie.
+Errors are thrown as `LiddieError`, with `status` (HTTP), `code` (when the API sends one) and `message`. The client retries `429`, `502`, `503`, `504` and network errors on reads and on payment creation (which is idempotent), with backoff. Amounts are checked before any request: at most 12 integer digits, 8 decimals and 15 significant digits, so a float with arithmetic noise such as `0.1 + 0.2` is refused instead of silently rounded; round prices to cents first. It never follows redirects, so your key is only ever sent to Liddie.
+
+Sandbox scenarios for `simulatePayment`: `paid`, `partial`, `underpaid`, `overpaid`, `expire`, `cancel`, `wrong_currency`, `repeat_deposit`, `aml_flag`.
 
 Withdrawals, mass payouts and API key management are deliberately not available with an API key; they live in the dashboard, behind two-factor authentication.
 
@@ -98,7 +108,8 @@ Withdrawals, mass payouts and API key management are deliberately not available 
 ## Tests
 
 ```bash
-npm test
+npm ci
+npm run check   # lint (ESLint), typecheck (tsc on the .d.ts) and tests (node:test)
 ```
 
 ## Documentation

@@ -24,7 +24,7 @@ const client = (fetchImpl, extra = {}) => new LiddieClient({ apiKey: KEY, fetch:
 
 describe('LiddieClient construction', () => {
   it('should refuse a live key in the sandbox and a test key in production', () => {
-    assert.throws(() => new LiddieClient({ apiKey: 'lid_live_x' }), LiddieError)
+    assert.throws(() => new LiddieClient({ apiKey: 'lid_live_0123456789abcdef' }), LiddieError)
     assert.throws(() => new LiddieClient({ apiKey: KEY, environment: 'production' }), LiddieError)
   })
 
@@ -35,6 +35,24 @@ describe('LiddieClient construction', () => {
 
   it('should refuse a key carrying a line break (header injection)', () => {
     assert.throws(() => new LiddieClient({ apiKey: `${KEY}\r\nX-Evil: 1` }), LiddieError)
+  })
+
+  it('should refuse keys with hidden characters before any request', () => {
+    for (const bad of [`${KEY}\u0000`, `${KEY} `, `${KEY}\t`, 'lid_test_', 'lid_test_short', `${KEY}ü`]) {
+      assert.throws(() => new LiddieClient({ apiKey: bad }), LiddieError, JSON.stringify(bad))
+    }
+  })
+
+  it('should refuse a timeout or retry count that would disable a safeguard', () => {
+    for (const extra of [{ maxRetries: Number.NaN }, { maxRetries: -1 }, { maxRetries: 1.5 }, { maxRetries: 11 }, { timeoutMs: 0 }, { timeoutMs: Number.POSITIVE_INFINITY }, { timeoutMs: '5000' }]) {
+      assert.throws(() => new LiddieClient({ apiKey: KEY, ...extra }), LiddieError, JSON.stringify(extra))
+    }
+  })
+
+  it('should not treat prototype keys as environments', () => {
+    for (const environment of ['__proto__', 'constructor', 'toString']) {
+      assert.throws(() => new LiddieClient({ apiKey: KEY, environment }), LiddieError)
+    }
   })
 
   it('should never reveal the API key in error messages', () => {
@@ -62,7 +80,7 @@ describe('createPayment', () => {
 
   it('should use the production API and checkout origins with a live key', async () => {
     const { impl, calls } = fakeFetch(jsonResponse(201, { paymentId: PAYMENT_ID, invoiceUrl: '/i/abc123' }))
-    const payment = await new LiddieClient({ apiKey: 'lid_live_x', environment: 'production', fetch: impl }).createPayment({ amount: 10 })
+    const payment = await new LiddieClient({ apiKey: 'lid_live_0123456789abcdef', environment: 'production', fetch: impl }).createPayment({ amount: 10 })
     assert.equal(calls[0].url, 'https://api.liddie.io/api/v1/payments')
     assert.equal(payment.checkoutUrl, 'https://dash.liddie.io/i/abc123')
   })
@@ -75,13 +93,46 @@ describe('createPayment', () => {
     assert.equal(calls[0].init.headers['Idempotency-Key'], calls[1].init.headers['Idempotency-Key'])
   })
 
-  for (const amount of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 'abc', undefined, null]) {
+  for (const amount of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 'abc', undefined, null, true, '0x10', '0b11', '1e2', ' 5', '5 ', '5_000', '-5', '+5', '.5', '5.', '19.999999999', '1234567890123', 1e13, '0', '0.00', '99999999999.99999999', '123456789012.12345678', 49.123456789, 1e-7, 1e21, -0, 10n, 0.1 + 0.2]) {
     it(`should reject the invalid amount ${String(amount)} before any request`, async () => {
       const { impl, calls } = fakeFetch()
       await assert.rejects(client(impl).createPayment({ amount }), LiddieError)
       assert.equal(calls.length, 0)
     })
   }
+
+  it('should accept numbers whose shortest decimal form is within the limits', async () => {
+    const { impl, calls } = fakeFetch(jsonResponse(201, {}), jsonResponse(201, {}), jsonResponse(201, {}))
+    await client(impl).createPayment({ amount: 49.9 })
+    await client(impl).createPayment({ amount: 0.3 })
+    await client(impl).createPayment({ amount: 123456789012.123 })
+    assert.deepEqual(calls.map((c) => JSON.parse(c.init.body).amount), [49.9, 0.3, 123456789012.123])
+  })
+
+  it('should accept plain decimal strings exactly', async () => {
+    const { impl, calls } = fakeFetch(jsonResponse(201, {}), jsonResponse(201, {}))
+    await client(impl).createPayment({ amount: '49.90' })
+    await client(impl).createPayment({ amount: '0.01' })
+    assert.equal(JSON.parse(calls[0].init.body).amount, 49.9)
+    assert.equal(JSON.parse(calls[1].init.body).amount, 0.01)
+  })
+
+  it('should treat a null idempotency key as absent and reject non-string keys', async () => {
+    const { impl, calls } = fakeFetch(jsonResponse(201, {}), jsonResponse(201, {}))
+    await client(impl).createPayment({ amount: 1, idempotencyKey: null })
+    await client(impl).createPayment({ amount: 1, idempotencyKey: null })
+    assert.notEqual(calls[0].init.headers['Idempotency-Key'], 'null')
+    assert.notEqual(calls[0].init.headers['Idempotency-Key'], calls[1].init.headers['Idempotency-Key'])
+    await assert.rejects(client(impl).createPayment({ amount: 1, idempotencyKey: 12345 }), LiddieError)
+  })
+
+  it('should reject unknown fields and drop null ones', async () => {
+    const { impl, calls } = fakeFetch(jsonResponse(201, {}))
+    await assert.rejects(client(impl).createPayment({ amount: 1, amoutn: 2 }), /Unknown payment field: amoutn/)
+    await assert.rejects(client(impl).createPayment({ amount: 1, __proto__: { currency: 'BTC' }, constructor: 1 }), LiddieError)
+    await client(impl).createPayment({ amount: 1, currency: null, metadata: { a: 1 } })
+    assert.deepEqual(JSON.parse(calls[0].init.body), { amount: 1, metadata: { a: 1 } })
+  })
 
   it('should reject an idempotency key with spaces', async () => {
     await assert.rejects(client(fakeFetch().impl).createPayment({ amount: 1, idempotencyKey: 'has space' }), LiddieError)
@@ -135,7 +186,7 @@ describe('getPayment and friends', () => {
   })
 
   it('should refuse sandbox simulation with a production client', async () => {
-    const live = new LiddieClient({ apiKey: 'lid_live_x', environment: 'production', fetch: fakeFetch().impl })
+    const live = new LiddieClient({ apiKey: 'lid_live_0123456789abcdef', environment: 'production', fetch: fakeFetch().impl })
     await assert.rejects(live.simulatePayment(PAYMENT_ID, 'paid'), LiddieError)
   })
 

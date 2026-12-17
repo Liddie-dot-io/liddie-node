@@ -4,9 +4,10 @@
 //
 // Flow for every delivery:
 //   1. read the RAW body (size-capped) and verify the signature and timestamp;
-//   2. skip deliveries already processed (dedupe on x-liddie-delivery-id);
+//   2. skip deliveries already processed (dedupe on the signed dedupeKey);
 //   3. read the payment back from the API: the webhook is a notification, not proof;
-//   4. fulfil only a settled payment that is not underpaid;
+//   4. fulfil only a settled payment that is not underpaid, once per order; send repeat
+//      and wrong-currency deposits to review;
 //   5. answer 2xx only after the work is durably done, so Liddie retries on failure.
 
 import { createServer } from 'node:http'
@@ -24,23 +25,48 @@ const liddie = new LiddieClient({
   environment: process.env.LIDDIE_ENV ?? 'sandbox',
 })
 
-// Replace both stores with your database: a table with a UNIQUE constraint on
-// delivery_id, and your orders table. In-memory state is lost on restart.
+// Replace both stores with your database. In-memory state is lost on restart.
+//
+// Deliveries: a table with a PRIMARY KEY on dedupe_key. Insert the key FIRST, in the same
+// transaction as the order update, and commit only when the work is done: a concurrent
+// duplicate then blocks on (or fails at) the key instead of running twice, and a failure
+// rolls the key back so Liddie's retry is processed.
 const processedDeliveries = new Set()
 const inFlight = new Set()
 
+// Orders are matched by the paymentId you stored when you created the payment, never by
+// merchantOrderId: a repeat deposit creates a child payment that inherits the parent's
+// merchantOrderId and metadata.
+const paidOrders = new Set()
 const orders = {
-  async markPaid(orderId, payment) {
-    // Idempotent in your database: UPDATE orders SET status='paid' WHERE id=? AND status<>'paid'
-    console.log(`Order ${orderId} paid: credited ${payment.netAmount} ${payment.currency}`)
+  async findByPaymentId(paymentId) {
+    // SELECT id FROM orders WHERE liddie_payment_id = ?
+    return { id: `order-for-${paymentId}` }
   },
-  async markUnderpaid(orderId, payment) {
-    console.log(`Order ${orderId} underpaid: received ${payment.amountPaid} of ${payment.amount} ${payment.currency}. Do not ship.`)
+  // Several deliveries of one payment can each say "fulfil" (a late payment.confirming
+  // retried after payment.finished, for example). Ship only on the transition to paid:
+  // UPDATE orders SET status='paid' WHERE id=? AND status<>'paid', then check the row count.
+  async markPaid(order, payment) {
+    if (paidOrders.has(order.id)) return
+    paidOrders.add(order.id)
+    console.log(`Order ${order.id} paid: credited ${payment.netAmount} ${payment.currency}. Ship it now.`)
   },
-  async markFailed(orderId, payment) {
-    console.log(`Order ${orderId} not paid: ${payment.status}`)
+  async markUnderpaid(order, payment) {
+    console.log(`Order ${order.id} underpaid: received ${payment.amountPaid} of ${payment.amount} ${payment.currency}. Do not ship.`)
+  },
+  async flagForReview(paymentId, payment) {
+    console.log(`Payment ${paymentId} needs review (repeat or wrong-currency deposit, or an amount mismatch: ${payment.amountPaid} ${payment.currency}). Do not ship automatically.`)
+  },
+  async markExpired(order) {
+    console.log(`Order ${order.id} expired before it was fully paid. Keep it reopenable: a late deposit can still settle it.`)
+  },
+  async markCancelled(order) {
+    console.log(`Order ${order.id} cancelled`)
   },
 }
+
+// Thrown when a delivery should be retried later rather than recorded.
+class RetryLater extends Error {}
 
 const readRawBody = (req) => new Promise((resolve, reject) => {
   const chunks = []
@@ -58,20 +84,40 @@ const readRawBody = (req) => new Promise((resolve, reject) => {
   req.on('error', reject)
 })
 
+/** @returns {Promise<boolean>} true when the delivery is done and its key may be recorded. */
 const handleDelivery = async (deliveryId, payload) => {
   const paymentId = String(payload.paymentId ?? '')
   // Source of truth: the payment as Liddie reports it now, under YOUR API key
   // (a payment of another merchant answers 404).
   const payment = await liddie.getPayment(paymentId)
-  // Use the order reference stored on the payment you just read back.
-  const orderId = payment.merchantOrderId ?? payment.metadata?.orderId
+  const decision = decideFulfilment(payload, payment)
 
-  switch (decideFulfilment(payload, payment)) {
-    case 'fulfil': await orders.markPaid(orderId, payment); break
-    case 'underpaid': await orders.markUnderpaid(orderId, payment); break
-    case 'failed': await orders.markFailed(orderId, payment); break
-    default: console.log(`Delivery ${deliveryId}: payment ${paymentId} is ${payment.status}, nothing to do yet`)
+  if (decision === 'pending') {
+    // payment.finished is sent once: if the API does not show it settled yet, ask Liddie
+    // to retry instead of dropping it. Earlier events are informational; keep the key
+    // unrecorded so a replay from the dashboard is processed again.
+    if (payload.event === 'payment.finished') throw new RetryLater(`payment ${paymentId} is ${payment.status}`)
+    console.log(`Delivery ${deliveryId}: payment ${paymentId} is ${payment.status}, nothing to do yet`)
+    return false
   }
+  // Repeat and wrong-currency deposits go to a person, whatever order they point at.
+  if (decision === 'review') {
+    await orders.flagForReview(paymentId, payment)
+    return true
+  }
+
+  const order = await orders.findByPaymentId(paymentId)
+  if (!order) {
+    console.warn(`Delivery ${deliveryId}: no order for payment ${paymentId}; review it by hand`)
+    return true
+  }
+  switch (decision) {
+    case 'fulfil': await orders.markPaid(order, payment); break
+    case 'underpaid': await orders.markUnderpaid(order, payment); break
+    case 'expired': await orders.markExpired(order); break
+    default: await orders.markCancelled(order)
+  }
+  return true
 }
 
 const server = createServer(async (req, res) => {
@@ -94,15 +140,14 @@ const server = createServer(async (req, res) => {
     return reply(401, 'Invalid signature')
   }
 
-  const { deliveryId, payload } = verified
-  if (!deliveryId) return reply(400, 'Missing delivery id')
+  // Dedupe on the key built from signed fields; the delivery-id header is not signed.
+  const { dedupeKey: deliveryId, payload } = verified
   if (processedDeliveries.has(deliveryId)) return reply(200, 'Already processed')
   if (inFlight.has(deliveryId)) return reply(409, 'Delivery in progress')
 
   inFlight.add(deliveryId)
   try {
-    await handleDelivery(deliveryId, payload)
-    processedDeliveries.add(deliveryId)
+    if (await handleDelivery(deliveryId, payload)) processedDeliveries.add(deliveryId)
     return reply(200, 'OK')
   } catch (err) {
     // A non-2xx answer makes Liddie retry with backoff.
@@ -112,5 +157,9 @@ const server = createServer(async (req, res) => {
     inFlight.delete(deliveryId)
   }
 })
+
+// Drop slow or stalled clients instead of holding a connection per byte.
+server.requestTimeout = 15_000
+server.headersTimeout = 10_000
 
 server.listen(PORT, () => console.log(`Listening on http://localhost:${PORT}/webhooks/liddie`))

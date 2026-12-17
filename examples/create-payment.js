@@ -20,7 +20,7 @@ try {
     currency: 'USDT_TRC20', // omit to let the payer pick a coin on the checkout
     merchantOrderId: orderId,
     metadata: { orderId, plan: 'pro-monthly' },
-    invoiceCallbackUrl: 'https://shop.example.com/thank-you',
+    invoiceCallbackUrl: 'https://example.com/thank-you', // must be a public HTTPS URL that resolves
     expiresIn: 3600,
     idempotencyKey: orderId, // a retry with the same order never creates a second invoice
   })
@@ -31,6 +31,7 @@ try {
   console.log('  pay exactly: ', payment.amount, payment.currency)
   console.log('  to address:  ', payment.depositAddress)
   console.log('  checkout:    ', payment.checkoutUrl)
+  // Store payment.paymentId on your order: webhooks are matched to orders by it.
 } catch (err) {
   if (err instanceof LiddieError) {
     console.error(`Liddie error (${err.status ?? 'no status'}${err.code ? `, ${err.code}` : ''}): ${err.message}`)

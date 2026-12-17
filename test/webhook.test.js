@@ -72,6 +72,38 @@ describe('verifyWebhook', () => {
     assert.equal(verifyWebhook({ rawBody: reserialized, headers: headersFor(BODY), secret: SECRET, nowSeconds: NOW }).ok, false)
   })
 
+  it('should read headers case-insensitively, including a Fetch API Headers object', () => {
+    const upper = Object.fromEntries(Object.entries(headersFor(BODY)).map(([k, v]) => [k.toUpperCase(), v]))
+    assert.equal(verifyWebhook({ rawBody: BODY, headers: upper, secret: SECRET, nowSeconds: NOW }).ok, true)
+    assert.equal(verifyWebhook({ rawBody: BODY, headers: new Headers(headersFor(BODY)), secret: SECRET, nowSeconds: NOW }).ok, true)
+  })
+
+  it('should take the event from the signed body and reject a mismatching header', () => {
+    const noHeader = { ...headersFor(BODY) }
+    delete noHeader['x-liddie-event']
+    assert.equal(verifyWebhook({ rawBody: BODY, headers: noHeader, secret: SECRET, nowSeconds: NOW }).event, 'payment.finished')
+    const forged = headersFor(BODY, { 'x-liddie-event': 'payment.confirming' })
+    assert.equal(verifyWebhook({ rawBody: BODY, headers: forged, secret: SECRET, nowSeconds: NOW }).ok, false)
+  })
+
+  it('should build the dedupe key from signed fields only', () => {
+    const a = verifyWebhook({ rawBody: BODY, headers: headersFor(BODY), secret: SECRET, nowSeconds: NOW })
+    const b = verifyWebhook({ rawBody: BODY, headers: headersFor(BODY, { 'x-liddie-delivery-id': 'attacker-fresh' }), secret: SECRET, nowSeconds: NOW })
+    assert.equal(a.dedupeKey, b.dedupeKey)
+    assert.notEqual(a.deliveryId, b.deliveryId)
+  })
+
+  it('should reject a signed body without event or paymentId', () => {
+    const body = JSON.stringify({ event: 'payment.finished' })
+    assert.equal(verifyWebhook({ rawBody: body, headers: headersFor(body, { 'x-liddie-sig': sign(body) }), secret: SECRET, nowSeconds: NOW }).ok, false)
+  })
+
+  it('should not throw on missing or odd header containers', () => {
+    for (const headers of [null, undefined, 42, 'x', []]) {
+      assert.equal(verifyWebhook({ rawBody: BODY, headers, secret: SECRET, nowSeconds: NOW }).ok, false)
+    }
+  })
+
   it('should reject when the secret is empty', () => {
     assert.equal(verifyWebhook({ rawBody: BODY, headers: headersFor(BODY), secret: '', nowSeconds: NOW }).ok, false)
   })

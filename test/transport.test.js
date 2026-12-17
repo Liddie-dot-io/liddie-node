@@ -28,6 +28,11 @@ before(async () => {
       })
       return undefined
     }
+    if (req.url === '/api/v1/payments?status=SWEPT') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.write('{"items":')
+      return undefined
+    }
     if (req.url === '/api/v1/payments?status=FINISHED') {
       setTimeout(() => { res.writeHead(200); res.end('{}') }, 2_000)
       return undefined
@@ -56,6 +61,11 @@ describe('real fetch transport', () => {
     const client = new LiddieClient({ apiKey: KEY, fetch: localFetch, maxRetries: 0 })
     await assert.rejects(client.getPayment(PAYMENT_ID), LiddieError)
     assert.deepEqual(captured, [])
+  })
+
+  it('should time out a body that stalls after the headers, as a LiddieError', async () => {
+    const client = new LiddieClient({ apiKey: KEY, fetch: localFetch, timeoutMs: 300, maxRetries: 0 })
+    await assert.rejects(client.listPayments({ status: 'SWEPT' }), (err) => err instanceof LiddieError && !String(err.message).includes(KEY))
   })
 
   it('should time out a slow response', async () => {
